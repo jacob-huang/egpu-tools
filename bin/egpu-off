@@ -260,7 +260,14 @@ fi
 
 # Make sure the device is awake before removal (runtime PM is normally
 # disabled by /etc/udev/rules.d/80-egpu-no-runpm.rules anyway).
-echo on > "$SYS_PCI/$GPU/power/control" 2>/dev/null || true
+rc=0
+# shellcheck disable=SC2016  # expanded by the inner sh
+egpu_run_bounded 10 sh -c 'echo on > "$1"' _ "$SYS_PCI/$GPU/power/control" 2>/dev/null || rc=$?
+if (( rc == 124 )); then
+  err "The driver is stuck, so the eGPU can't be detached. Don't unplug it: save your work and"
+  err "shut the PC down first (runbook T6, T12)."
+  exit 3
+fi
 
 for f in "${ORDER[@]}"; do
   [[ -e $SYS_PCI/$f ]] || continue

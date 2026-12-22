@@ -5,7 +5,7 @@
 # Everything here is read-only: detection, session checks, output helpers.
 # Changes to the system (PCI remove/rescan, sysfs writes) live in the scripts.
 
-EGPU_TOOLS_VERSION="1.1.1"
+EGPU_TOOLS_VERSION="1.2.0"
 
 # --- Output -------------------------------------------------------------------
 c_red=$'\e[31m' c_grn=$'\e[32m' c_yel=$'\e[33m' c_bld=$'\e[1m' c_off=$'\e[0m'
@@ -31,12 +31,30 @@ egpu_need_root() {
   exec "${sudo_cmd[@]}" -- env EGPU_CONFIG="${EGPU_CONFIG:-/etc/egpu-tools.conf}" "$self" "$@"
 }
 
+# --- Bounded commands -----------------------------------------------------------
+# Run a command, but give up waiting after $1 seconds and return 124. Unlike
+# timeout(1), this also returns when the command is stuck in the kernel (D state)
+# and can't be killed, which is what a write to a hung GPU does.
+egpu_run_bounded() {
+  local secs=$1 pid i; shift
+  "$@" &
+  pid=$!
+  for ((i = 0; i < secs * 5; i++)); do
+    kill -0 "$pid" 2>/dev/null || { wait "$pid"; return; }
+    sleep 0.2
+  done
+  kill -0 "$pid" 2>/dev/null || { wait "$pid"; return; }
+  kill "$pid" 2>/dev/null || true
+  return 124
+}
+
 # --- Configuration -------------------------------------------------------------
 # Defaults; /etc/egpu-tools.conf (or $EGPU_CONFIG) can override them.
 EGPU_PCI_ID=""            # vendor:device of the eGPU (e.g. 1002:744c); empty = auto-detect
 EGPU_TB_NAME=""           # Thunderbolt device_name of the enclosure (e.g. "Core X V2"); empty = auto
 EGPU_WAIT_TB=120          # egpu-on: seconds to wait for the enclosure to appear
 EGPU_WAIT_GPU=45          # egpu-on: seconds to wait for the driver to bind after a rescan
+EGPU_SETTLE=6             # egpu-on: seconds the link must stay up before the GPU is used
 EGPU_REMOVE_TIMEOUT=90    # egpu-off: seconds to wait for each PCI function to be removed
 EGPU_ALLOW_EXTRA=""       # egpu-off: extra process names (comm) allowed to hold the eGPU
 
@@ -53,7 +71,7 @@ egpu_load_config() {
     case "$key" in
       EGPU_PCI_ID)  [[ -z "$val" || "$val" =~ ^[0-9a-fA-F]{4}:[0-9a-fA-F]{4}$ ]] \
                       || { warn "$file: ignoring invalid EGPU_PCI_ID '$val'"; continue; } ;;
-      EGPU_WAIT_TB|EGPU_WAIT_GPU|EGPU_REMOVE_TIMEOUT)
+      EGPU_WAIT_TB|EGPU_WAIT_GPU|EGPU_SETTLE|EGPU_REMOVE_TIMEOUT)
                     [[ "$val" =~ ^[0-9]+$ ]] || { warn "$file: ignoring invalid $key '$val'"; continue; } ;;
       EGPU_TB_NAME|EGPU_ALLOW_EXTRA) ;;
       *) warn "$file: unknown setting $key"; continue ;;
@@ -138,6 +156,60 @@ egpu_healthy() {
   [[ -n "$(egpu_driver "$1")" ]] || return 1
   [[ "$(egpu_rpm "$1")" != error ]] || return 1
   [[ -e /dev/dri/by-path/pci-$1-render ]] || return 1
+}
+
+# True if the GPU answers on the bus. A card that dropped off reads all ff. Tries
+# three times, because some cards drop out for a few milliseconds.
+egpu_answers() {
+  local i id
+  for i in 1 2 3; do
+    (( i == 1 )) || sleep 0.2
+    id=$(od -An -tx1 -N4 "$SYS_PCI/$1/config" 2>/dev/null | tr -d ' \n')
+    [[ ${#id} -eq 8 && "$id" != ffffffff ]] && return 0
+  done
+  return 1
+}
+
+# Read a kernel log on stdin and print the first amdgpu message showing that GPU $1
+# has hung since its driver last started (or last reset it successfully).
+egpu_log_hang() {
+  awk -v gpu="$1" '
+    !index($0, gpu) { next }
+    /initializing kernel modesetting|GPU reset.*succeeded/ { hang = ""; next }
+    /SMU is in hanged state|MES.*failed to respond|GPU Recovery Failed|device lost from bus|Fatal error during GPU init|ACK should not assert/ {
+      if (hang == "") hang = $0 }
+    END { sub(/^.*amdgpu [0-9a-f:.]+: /, "", hang); if (hang != "") print hang }'
+}
+egpu_hang() { journalctl -k -b --no-pager -q 2>/dev/null | egpu_log_hang "$1"; }
+
+# Kernel module to load by hand for GPU $1 if nothing has loaded it, or empty.
+# Only amdgpu: it can be blacklisted on purpose (runbook T12).
+SYS_MODULE=/sys/module
+egpu_missing_module() {
+  [[ "$(cat "$SYS_PCI/$1/vendor" 2>/dev/null)" == 0x1002 && ! -d "$SYS_MODULE/amdgpu" ]] && echo amdgpu
+  return 0
+}
+
+# Identifies the current connection: it changes when the enclosure or the GPU
+# disconnects and comes back, because sysfs then creates new directories.
+egpu_link_id() {
+  local tb gpu
+  tb=$(egpu_tb_dev) gpu=$(egpu_gpu_addr)
+  [[ -n "$tb$gpu" ]] || return 0
+  echo "$(stat -c %i "${tb:-/nonexistent}" 2>/dev/null):$(stat -L -c %i "$SYS_PCI/${gpu:-nonexistent}" 2>/dev/null)"
+}
+
+# Wait until the connection has stayed the same for $1 seconds; fail after $2.
+egpu_wait_settled() {
+  local need=$1 max=$2 start=$SECONDS since=$SECONDS id prev=""
+  while (( SECONDS - start <= max )); do
+    id=$(egpu_link_id)
+    [[ -n "$id" && "$id" == "$prev" ]] || since=$SECONDS
+    prev=$id
+    [[ -n "$id" ]] && (( SECONDS - since >= need )) && return 0
+    sleep 0.2
+  done
+  return 1
 }
 
 # Thunderbolt/USB4 device directory of the enclosure, or empty. Skips the host

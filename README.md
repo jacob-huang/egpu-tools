@@ -66,7 +66,7 @@ Both commands ask for your password once (they re-run themselves with `sudo`). T
 1. **Start your desktop apps first.** Electron apps (VS Code and others) and GTK 4 apps (such as the Ptyxis terminal) open every GPU when they start, and an app holding the eGPU blocks `egpu-off` later. Apps started before the eGPU appears never see it.
 2. **Power on the enclosure** and wait about 5–10 s for it to settle.
 3. **Plug the USB4 cable** into the PC's USB4 / Thunderbolt port. Use a certified USB4 40 Gb/s, TB4 or TB5 cable; a plain USB-C cable won't carry PCIe.
-4. **Run `egpu-on`.** You can also run it before steps 2–3: it waits up to 120 s (`--wait SECS`) for the enclosure. The first time, it authorizes the enclosure with `boltctl`.
+4. **Run `egpu-on`.** You can also run it before steps 2–3: it waits up to 120 s (`--wait SECS`) for the enclosure. The first time, it authorizes the enclosure with `boltctl`. If `amdgpu` is blacklisted, it loads the driver once the link has been up for 6 s.
 5. **Check the summary.** A typical result:
 
    ```
@@ -148,7 +148,7 @@ Exit codes are stable, so you can script around them:
 
 ## Common issues and troubleshooting
 
-Work through the symptom that matches. The runbook's [troubleshooting section](docs/RUNBOOK.md#6-troubleshooting) has the full checks (T1–T11) and a [diagnostics bundle](docs/RUNBOOK.md#collect-diagnostics-for-a-bug-report) for bug reports.
+Work through the symptom that matches. The runbook's [troubleshooting section](docs/RUNBOOK.md#6-troubleshooting) has the full checks (T1–T12) and a [diagnostics bundle](docs/RUNBOOK.md#collect-diagnostics-for-a-bug-report) for bug reports.
 
 **`egpu-on` says the enclosure isn't detected (exit `2`)**
 1. Check the enclosure is powered on: power cord, PSU switch, power LED or fans.
@@ -163,12 +163,16 @@ The GNOME rule isn't installed, so GNOME would take the card. Run `install.sh` (
 1. A GPU that hung after waking from power saving is re-initialized for you: `egpu-on` asks, then removes and rescans it (`-y` skips the question). See [T5](docs/RUNBOOK.md#t5-runtime-pm-hang-card-dead-but-still-on-the-bus).
 2. If it doesn't come back, power-cycle: run `egpu-off` if it can, unplug the cable, switch the enclosure off and on, then plug back in and run `egpu-on`. See [T6](docs/RUNBOOK.md#t6-software-detach-hangs-or-the-gpu-comes-back-broken).
 
+**The PC freezes right after plugging in, or `egpu-on` says the eGPU doesn't answer or has hung (exit `3`)**
+1. Shut the PC down fully (hold the power button if it hangs), then switch the enclosure off. Nothing less clears it.
+2. If it happens at plug-in, the USB-C link may be resetting after about 2 s, just as the driver starts. If the PC's own GPU isn't AMD, blacklist `amdgpu` and let `egpu-on` load it once the link has settled. See [T12](docs/RUNBOOK.md#t12-pc-freezes-at-plug-in-the-usb-c-link-resets-after-2-s).
+3. If it happens under load with an RDNA4 card, see [T11](docs/RUNBOOK.md#t11-rdna4-card-radeon-ai-pro-r9700-drops-out-or-hangs).
+
 **The GPU fails to initialize: `ring gfx_0.0.0 test failed (-110)`, `Fatal error during GPU init`, or `device lost from bus!` in `journalctl -k`**
-Treat it as a power-delivery fault:
-1. Switch the enclosure off, then unplug its AC cord and the USB4 cable.
-2. Reseat every PCIe power connector on the GPU (and at the PSU, if its cables are modular).
-3. Leave AC unplugged for about a minute so the PSU resets, then power on and plug the cable back in.
-4. If the card still drops off the bus with every connector seated, suspect the enclosure's PSU. See [T4](docs/RUNBOOK.md#t4-gpu-present-but-amdgpu-didnt-bind).
+The card dropped off the bus for an instant while the driver was starting. It can happen on one plug-in and not the next.
+1. Shut the PC down fully, then switch the enclosure off.
+2. Turn off PCIe link-speed switching with a one-line `amdgpu` option. This stopped it on the test machine, with no change in overall speed. See [T4](docs/RUNBOOK.md#t4-gpu-present-but-amdgpu-didnt-bind).
+3. Start the PC and connect the eGPU again.
 
 This was also seen after booting with the enclosure on; if it happens only at boot, connect the eGPU after logging in instead. `BAR 0 ... failed to assign` lines are harmless: they only mean Resizable BAR is off.
 
@@ -213,7 +217,7 @@ The file also holds timeouts and extra processes allowed to hold the eGPU during
 | | Status |
 |---|---|
 | Razer Core X V2 + AMD RX 7900 XTX, USB4 40 Gb/s, Ubuntu 26.04, GNOME 50 Wayland | Tested |
-| AMD RDNA4 (tested: Radeon AI PRO R9700, same enclosure) | **Not reliable:** the GPU hangs under load and needs a full power-off. No known fix; see [T11](docs/RUNBOOK.md#t11-rdna4-card-radeon-ai-pro-r9700-drops-out-freezes-the-pc-or-hangs) |
+| AMD RDNA4 (tested: Radeon AI PRO R9700, same enclosure) | **Not reliable:** the GPU hangs under load and needs a full power-off. No known fix; see [T11](docs/RUNBOOK.md#t11-rdna4-card-radeon-ai-pro-r9700-drops-out-or-hangs) |
 | Other Thunderbolt 3/4/5 or USB4 enclosures, other AMD GPUs | Expected to work |
 | NVIDIA (proprietary driver) | Detection and `/dev/nvidiaN` checks are implemented but untested |
 | KDE Plasma, other desktops | The scripts work; the GNOME-specific checks just pass. Hot-remove behavior of other compositors is untested |

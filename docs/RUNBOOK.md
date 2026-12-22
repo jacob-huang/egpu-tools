@@ -73,6 +73,7 @@ flowchart TB
 | Avoid apps blocking a later detach: start Electron/GTK 4 apps (e.g. Orca IDE, Ptyxis) **before** bringing the eGPU online, because apps started afterwards open it (`egpu-on` prints this tip; §4 step 2) | Start apps, then `egpu-on` |
 | Wait longer for you to power on and plug in | `egpu-on --wait 300` |
 | Re-initialize a broken GPU without asking (T5) | `egpu-on -y` |
+| Load the driver after plugging in, if `amdgpu` is blacklisted (T12) | `egpu-on` |
 | Check whether it's safe to detach (changes nothing) | `egpu-off --dry-run` |
 | Safely detach before powering off or unplugging (§4). You can stay logged in while the [`mutter-device-ignore` mitigation](#mitigation-stop-gnome-from-managing-the-egpu-mutter-device-ignore) is in effect. **Log out of GNOME first only if `egpu-off` reports that GNOME manages the eGPU** (exit `2`), then run it from a text console or SSH | `egpu-off` (add `-y` to skip the prompt) |
 | Detach even if apps are using it (they may crash) | `egpu-off --force` |
@@ -101,7 +102,7 @@ flowchart TB
 | `0` | eGPU online and healthy | Detached, or already absent |
 | `1` | Usage or environment error | Usage or environment error |
 | `2` | Enclosure not detected | Blocked: GNOME manages the card while a graphical session is active, a monitor on the eGPU, or processes using it |
-| `3` | GPU didn't come up, or is unhealthy | Removal failed or timed out: **don't power off**, see T6 |
+| `3` | GPU didn't come up, is unhealthy, doesn't answer or has hung, or the link keeps dropping | Removal failed or timed out: **don't power off**, see T6 |
 | `4` | Aborted at the prompt | Aborted at the prompt |
 | `5` | Blocked: a graphical session is active and GNOME would manage the eGPU (ignore rule not installed) or holds the broken card it would remove | — |
 
@@ -111,6 +112,8 @@ flowchart TB
 - refuses to re-initialize a broken GPU if `gnome-shell` holds its card.
 
 Both refusals exit with `5` and can be overridden with `--allow-graphical-session`. With no graphical session (a text console or SSH while logged out), nothing is refused. At the end, the summary's `GNOME` line reports whether GNOME manages the eGPU, i.e. whether `egpu-off` can detach it without logging out. See [Known risk](#known-risk-gnomemutter-crash-on-hot-remove).
+
+**`egpu-on` link and hang checks** (same as the `--help` output). If the GPU has no driver yet, `egpu-on` first waits until the connection has stayed up for `EGPU_SETTLE` seconds (default 6), then loads `amdgpu` if it's blacklisted. If the card doesn't answer on the bus, or the kernel log shows that it has hung, `egpu-on` stops with exit `3` and tells you to power off, because touching the card would freeze the script too. See [T12](#t12-pc-freezes-at-plug-in-the-usb-c-link-resets-after-2-s) and [T11](#t11-rdna4-card-radeon-ai-pro-r9700-drops-out-or-hangs).
 
 **`egpu-on` summary tip** (same as the `--help` output). After a successful run, the summary ends with a tip: Electron apps (Orca IDE, VS Code) and GTK 4 apps (Ptyxis) started from now on open the eGPU even if they don't use it, and they block `egpu-off` until you quit them. Start such apps before `egpu-on` when you can. See the tip in §4 step 2.
 
@@ -178,6 +181,7 @@ sequenceDiagram
     H->>E: USB4 link training (40 Gb/s)
     H->>H: boltd checks stored device (policy iommu) and authorizes
     H->>H: PCIe tunnel up, bridges and GPU enumerated
+    Note over H,D: If amdgpu is blacklisted (T12), egpu-on loads it here
     H->>D: amdgpu probes GPU (about 3 s): VRAM, SMU, DC
     D-->>H: /dev/dri/cardN + renderD12x created
     H->>H: udev rule sets power/control=on
@@ -191,10 +195,12 @@ sequenceDiagram
 > | Enclosure off or unplugged | Waits (default 120 s, `--wait SECS`) for you to power on and plug in |
 > | Connected but not authorized | `boltctl authorize`, or `enroll --policy auto` the first time |
 > | Detached by `egpu-off`, cable still in | PCI rescan |
+> | On the bus, driver not loaded (`amdgpu` blacklisted, [T12](#t12-pc-freezes-at-plug-in-the-usb-c-link-resets-after-2-s)) | Waits for the link to settle, then loads `amdgpu` |
+> | On the bus but not answering, or hung | Stops (exit `3`): needs a full power-off |
 > | On the bus but broken (T5 hang) | Asks, then PCI remove and rescan (`-y` skips the prompt) |
 > | Already healthy | Reports status only |
 >
-> It then makes sure runtime PM is off, checks Vulkan sees the RX 7900 XTX, and prints the PCI address, VRAM, USB4 link speed, power limit (with a warning if it reads 0 W, see [T10](#t10-power-limit-reads-0-w-and-the-clocks-stay-at-the-lowest-step)) and a **GNOME** line saying whether GNOME manages the eGPU (if it does, log out before `egpu-off`), plus a tip that Electron/GTK 4 apps started from then on will open the eGPU and block `egpu-off` until you quit them. Exit codes: `0` online, `2` enclosure not detected, `3` GPU didn't come up or is unhealthy, `4` aborted, `5` blocked by the session check.
+> It then makes sure runtime PM is off, checks Vulkan sees the RX 7900 XTX, and prints the PCI address, VRAM, USB4 link speed, power limit (with a warning if it reads 0 W, see [T10](#t10-power-limit-reads-0-w-and-the-clocks-stay-at-the-lowest-step)) and a **GNOME** line saying whether GNOME manages the eGPU (if it does, log out before `egpu-off`), plus a tip that Electron/GTK 4 apps started from then on will open the eGPU and block `egpu-off` until you quit them. Exit codes: `0` online, `2` enclosure not detected, `3` GPU didn't come up, is unhealthy or has hung, `4` aborted, `5` blocked by the session check.
 >
 > **Session check.** While a GNOME/X11 session is active, `egpu-on` refuses (exit `5`) to attach the eGPU if `/etc/udev/rules.d/81-egpu-mutter-ignore.rules` is missing, because GNOME would take the card and you couldn't detach it later without logging out. It also refuses to re-initialize a broken GPU that `gnome-shell` holds, since that removal is the crash in "Known risk". Override with `--allow-graphical-session`. Run from a text console or SSH while logged out, nothing is refused.
 >
@@ -438,7 +444,9 @@ flowchart TD
     C -- no --> T3["T3: PCIe tunnel / rescan"]
     C -- yes --> D{"driver in use:<br/>amdgpu?"}
     D -- no --> T4["T4: driver probe failed"]
-    D -- yes --> M{"Kernel log shows<br/>trn=, SMU hanged or<br/>MES failed?"}
+    D -- yes --> N{"Froze at plug-in, or<br/>kernel log shows trn=?"}
+    N -- yes --> T12["T12: USB-C link reset<br/>power off fully"]
+    N -- no --> M{"Kernel log shows<br/>SMU hanged or<br/>MES failed?"}
     M -- yes --> T11["T11: RDNA4 card<br/>drops out or hangs"]
     M -- no --> E{"runtime_status<br/>= error, or Vulkan says<br/>INCOMPATIBLE_DRIVER?"}
     E -- yes --> T5["T5: runtime PM hang<br/>remove and rescan"]
@@ -480,12 +488,30 @@ journalctl -k -b | grep "$GPU" | grep -iE 'error|fail|firmware'
 ```
 - Firmware errors: check that the `linux-firmware` package is up to date.
 - `BAR 0 ... failed to assign` / `Not enough PCI address space for a large BAR` is **expected** and harmless. It only means Resizable BAR is off.
-- **`ring gfx_0.0.0 test failed (-110)` → `Fatal error during GPU init`, or `device lost from bus!` during probe:** the GPU failed partway through initialization. Seen on 2026-11-26 on a second host:
-  - **After booting with the enclosure on.** The kernel reset the USB4 tunnel at about 5 s into boot (`pciehp: Card present`, `ACSViol` AER errors), then the probe failed. A PCI remove and rescan (`egpu-on -y`) didn't help, and left the enclosure's PCIe bridges unreachable (`device inaccessible`, `bridge configuration invalid ([bus ff-ff])`).
-  - **After a plain power-cycle.** The card went through SMU and display init, then dropped off the bus (`device lost from bus!`) as the driver brought it up to working power.
-  - **What worked: a full power reset.** Switch the enclosure off, then unplug the AC cord and the USB4 cable. Reseat every PCIe power connector on the GPU (and at the PSU, if modular), leave AC unplugged for about a minute so the PSU resets, then power on and plug the cable back in.
-  - **Not the PSU:** later the same enclosure held the card's full 339 W on both hosts, so the trigger of these failures is unknown. If the card keeps failing with every connector seated, try another host before suspecting the PSU. Fans at 0 rpm at idle are normal for this card. A card that comes up but stays at its lowest clocks is a different problem: see [T10](#t10-power-limit-reads-0-w-and-the-clocks-stay-at-the-lowest-step).
-  - The `ACSViol` errors on the host's Thunderbolt root port and a single `pci_channel_io_perm_failure` notice to `amdgpu` also appear on every successful hot-plug on that host, so they don't indicate a problem on their own.
+- **`ring gfx_0.0.0 test failed (-110)`, `Fatal error during GPU init`, or `device lost from bus!` right after `SMU is initialized successfully!`:** the card dropped off the bus for an instant while the driver was starting. Seen on Host B, on and off, on 2026-11-26 and 2026-12-21.
+
+  **Fix: turn off PCIe link-speed switching** (default mask `0xfff7bfff` without `0x4`), then power-cycle and reconnect:
+
+  ```bash
+  cat /sys/module/amdgpu/parameters/ppfeaturemask      # if this isn't 0xfff7bfff, clear bit 0x4 in your value instead
+  echo "options amdgpu ppfeaturemask=0xfff7bffb" | sudo -A tee /etc/modprobe.d/egpu-no-pcie-dpm.conf
+  ```
+
+  The option applies to every `amdgpu` GPU in the PC. If the driver loads from the initramfs, also run `sudo -A update-initramfs -u`. To undo, delete the file.
+
+  **Evidence** (RX 7900 XTX, every logged start that got as far as SMU init):
+
+  | Setting | Starts | PCI error (`UnsupReq` from `1002:1479`, or `device lost`) within 0.4 s of SMU init | Failed |
+  |---|---|---|---|
+  | Default | 15 | 13 | 4 |
+  | `0xfff7bffb` | 3 | 0 | 0 |
+
+  - The error also appears in most *good* starts, usually about 0.15 s after SMU init. The likely explanation is that the card drops out briefly nearly every time, and the start fails only if the driver needs the card at that moment. Three clean starts are strong evidence, not proof.
+  - **Speed:** `egpu-bench --quick` gave the same totals (vkmark 41,584 against 41,370 and 41,968; glmark2 13,746 against 13,646 and 13,835) and the same 305 W peak. The glmark2 `terrain` scene was 15–19% slower in that one run; not rechecked.
+  - **Reseating isn't the fix.** This section used to recommend reseating the power connectors and resetting the PSU, after a good start on 2026-11-26. On 2026-12-21, reseating the card and all its power cables didn't prevent the next failure.
+  - The card needs a full power-off after a failed start ([T12](#t12-pc-freezes-at-plug-in-the-usb-c-link-resets-after-2-s), "Recovery"). On 2026-11-26 a PCI remove and rescan didn't help, and left the enclosure's PCIe bridges unreachable.
+- **The same failure after booting with the enclosure on** (2026-11-26): the kernel reset the USB4 tunnel about 5 s into boot (`pciehp: Card present`, `ACSViol` AER errors), then the probe failed. Connect the eGPU after logging in instead.
+- Harmless: `ACSViol` errors on the host's Thunderbolt root port, which appear on every hot-plug on Host B, and fans at 0 rpm at idle. A card that comes up but stays at its lowest clocks is a different problem: see [T10](#t10-power-limit-reads-0-w-and-the-clocks-stay-at-the-lowest-step).
 
 ### T5. Runtime PM hang: card dead but still on the bus
 **This is the known failure on this setup** (first seen 2026-11-10).
@@ -585,36 +611,71 @@ Trade-off: `/sys/class/typec` (USB-C role and alt-mode status) disappears. USB-C
 
 Ruled out on that host: the enclosure's PSU (the same card holds 339 W on the reference host) and the PCIe `ACSViol` errors on its Thunderbolt root port (booting with `pci=noaer` removed the error reports, but the 0 W limit remained).
 
-### T11. RDNA4 card (Radeon AI PRO R9700) drops out, freezes the PC or hangs
+### T11. RDNA4 card (Radeon AI PRO R9700) drops out or hangs
 
-**Status: no fix known (2026-12-21). Don't rely on this card as an eGPU on Linux.** Seen with an ASRock Radeon AI PRO R9700 (Navi 48, `1002:7551`) in the Core X V2 on Host B (Dell Pro Micro Plus, Intel Thunderbolt 4), kernel 7.0.0-48, `linux-firmware` 20260319, Mesa 26.2.4. The RX 7900 XTX had worked in the same enclosure model on the same port. Other RDNA4 cards (9070 XT, 9060 XT) have similar reports.
+**Status: no fix known (2026-12-21). Don't rely on this card as an eGPU on Linux.** Seen with an ASRock Radeon AI PRO R9700 (Navi 48, `1002:7551`) in the Core X V2 on Host B (Dell Pro Micro Plus, Intel Thunderbolt 4), kernel 7.0.0-48, `linux-firmware` 20260319, Mesa 26.2.4. Other RDNA4 cards (9070 XT, 9060 XT) have similar reports.
 
 ```bash
-journalctl -k -b | grep -E 'trn=|UnsupReq|device lost|hanged state|ring .* timeout|MES.*failed to respond'
+journalctl -k -b | grep -E 'UnsupReq|device lost|hanged state|ring .* timeout|MES.*failed to respond'
 ```
-
-There were three separate problems:
 
 | Problem | Signs | Result |
 |---|---|---|
-| **Freeze at plug-in** | The enclosure disconnects about 1.3 s after the PCIe link comes up, then reconnects within a second (all 4 hot-plugs with this card; none of 8 logged with the 7900 XTX on this host). `amdgpu` starts during the gap, reads all `ff` and loops on `trn=2 ACK should not assert!`. Seen on 7.0.0-44 and -48 | **Avoided** by loading `amdgpu` by hand once the link has settled |
 | **Dropouts every 2 s** | The GPU vanishes from the bus for a few milliseconds. Each time, the card's own PCIe switch (`1002:1479`) logs `UnsupReq` and `device recovery failed`. Ends in `device lost from bus!` and `SMU is in hanged state` | **Stopped** by turning off PCIe link-speed switching: `ppfeaturemask=0xfff7bffb` (the default without `0x4`) |
 | **GPU hang** | `ring gfx_0.0.0 timeout`, then `MES(0) failed to respond to msg=RESET`; the GPU reset never finishes | **Not fixed** |
 
 The hang came on the third GPU program after boot, nearly 3 minutes into 1080p `glmark2`, at about 50 W and 50 °C. Before that, `vkmark` had passed at up to 285 W, so power and heat are unlikely causes. There were no dropouts or PCIe errors at the time.
 
-**What others found:** [an owner of the same card](https://raw.githubusercontent.com/zoan37/omarchy-setup/master/r9700-egpu-thunderbolt.md) (October 2026) gets the same hang in a different dock, on an AMD and an Intel host, with kernels 6.18 and 7.2 and two newer MES firmware versions. The card passed the same test on Windows 11, which points to the Linux driver rather than the card. Their only workaround is a single long-running process, such as one `llama-server`. [Another owner](https://community.frame.work/t/egpu-bootloop-issues-on-fedora-44/82128?page=8) still had hangs in December 2026 with power management off. That write-up links it to drm/amd issues #5036, #5100 and #5294; check those before trying again.
+**It isn't the enclosure or the link:** the same evening the RX 7900 XTX finished the same `egpu-bench --quick` run in the same enclosure, on the same cable and port, with no dropouts, PCIe errors or hangs. (The R9700 also froze the PC at plug-in, but so did the 7900 XTX. That's a separate problem, [T12](#t12-pc-freezes-at-plug-in-the-usb-c-link-resets-after-2-s).)
 
-**Recovery:** a full power-off of both the PC and the enclosure. `systemctl poweroff` and SysRq both failed here, so the PC's power had to be cut. Until then, anything that opens the GPU freezes too, including the file manager and graphical password dialogs. **`egpu-on` can't recover this**: it froze on the plug-in failure, and it doesn't detect an SMU or MES hang, so it can report a hung card as healthy.
+**What others found:** [an owner of the same card](https://raw.githubusercontent.com/zoan37/omarchy-setup/master/r9700-egpu-thunderbolt.md) (October 2026) gets the same hang in a different dock, on an AMD and an Intel host, with kernels 6.18 and 7.2 and two newer MES firmware versions. The card passed the same test on Windows 11, which points to the Linux driver rather than the card. Their only workaround is a single long-running process, such as one `llama-server`. [Another owner](https://community.frame.work/t/egpu-bootloop-issues-on-fedora-44/82128?page=8) still had hangs in December 2026 with power management off. The first write-up links it to drm/amd issues #5036, #5100 and #5294; check those before trying again.
 
-**To test an RDNA4 card again,** with the eGPU unplugged, create `/etc/modprobe.d/egpu-test.conf`:
+**Recovery:** a full power-off of the PC and the enclosure, as in [T12](#t12-pc-freezes-at-plug-in-the-usb-c-link-resets-after-2-s). `egpu-on` recognizes the hang and stops with exit `3`.
+
+**To test an RDNA4 card again,** put this in a file such as `/etc/modprobe.d/egpu-rdna4-test.conf` before connecting it, and delete the file afterwards:
 
 ```
-blacklist amdgpu
 options amdgpu ppfeaturemask=0xfff7bffb
 ```
 
-Plug in, wait 15 s, then run `sudo modprobe amdgpu`. Save your work first. **Delete the file before using another AMD card**, because it stops that card's driver from loading too. Not tried: Ubuntu's 7.3 kernel (`linux-image-oem-26.04b`) and the card in a desktop PCIe slot.
+Not tried: Ubuntu's 7.3 kernel (`linux-image-oem-26.04b`) and the card in a desktop PCIe slot.
+
+### T12. PC freezes at plug-in: the USB-C link resets after 2 s
+
+**Symptom:** right after you plug in the cable, `egpu-on`, the file manager and anything else that opens the GPU freezes, and the PC won't shut down. The GPU's PCI config reads all `ff`, and the kernel log repeats `trn=2 ACK should not assert!`.
+
+```bash
+journalctl -k -b | grep -E 'thunderbolt 0-1|Slot\(|dell_wmi: Unknown|trn='
+```
+
+**What happens:** the whole USB-C connection (USB 2, USB 3 and Thunderbolt) resets about 2.1 s after the enclosure appears, and comes back within a second. `amdgpu` starts during the gap, finds no card and gets stuck in the kernel.
+
+**Seen on Host B on 2026-12-21,** on every plug-in that day while the PC was running, with both the RX 7900 XTX and the R9700, on kernels 7.0.0-44 and -48, and with `amdgpu` not loaded at all. None of the 8 hot-plugs logged in November reset. The cause is unknown:
+
+- A Dell firmware event (`dell_wmi: Unknown key with type 0x0012 and code 0x0008`) comes about 0.25 s before the reset. In November it was logged on only one hot-plug, one where the card failed to start.
+- The BIOS version didn't change, and no Thunderbolt-related package was updated in between.
+- Swapping the cable's ends didn't help. One replug dropped several times and ended in an authorization error, so the cable or a port isn't ruled out. A different cable hasn't been tried.
+
+**Workaround:** keep `amdgpu` from loading by itself, and let `egpu-on` load it once the connection has been up for `EGPU_SETTLE` seconds (default 6). It's a one-time setup:
+
+```bash
+echo "blacklist amdgpu" | sudo tee /etc/modprobe.d/egpu-no-autoload.conf
+```
+
+> ⚠️ **Only do this if the PC's own GPU doesn't use `amdgpu`** (Host B has Intel graphics). On a PC with AMD graphics, such as Host A, it would leave you without a display driver.
+
+With this, `egpu-on` got past the reset on all 6 plug-ins it was used for on 2026-12-21. Two of those starts then failed for a different reason, fixed in [T4](#t4-gpu-present-but-amdgpu-didnt-bind).
+
+From then on, connect the eGPU after logging in, and run `egpu-on` after every plug-in: without it, the GPU has no driver. To undo, delete the file.
+
+**Recovery once it has frozen:** nothing short of a full power-off helps.
+
+1. Save your work. Don't unplug the cable yet, and don't start new apps: they can freeze too, and so can graphical password dialogs.
+2. Run `systemctl poweroff`. If the PC is still on after 2 minutes, hold the power button or cut its power. That was needed on Host B, where SysRq didn't work either.
+3. With the PC off, switch the enclosure off and unplug the USB4 cable and the AC cord for a minute.
+4. Start the PC with the eGPU unplugged.
+
+`egpu-on` recognizes a card in this state and stops with exit `3` instead of freezing.
 
 ### Collect diagnostics for a bug report
 ```bash
@@ -805,4 +866,5 @@ Re-checks, the full-load stress test at 8K (the card holds its 339 W limit), hos
 | 2026-11-26 | Version 1.1.0. New T10: a 0 W power limit keeps the eGPU at its lowest clocks when the kernel thinks the PC runs on battery. Seen on a Dell Pro Micro Plus, whose USB-C ports (`ucsi_acpi`) register as offline power supplies; fixed by blacklisting `ucsi_acpi`. `egpu-on` shows the power limit and warns at 0 W (exit codes unchanged); `egpu-bench` reports `on mains` and no longer exits 1 on success. T4: the enclosure PSU was ruled out. `reference-benchmarks.md`: Host B specs and results, including a Balanced vs Performance comparison. |
 | 2026-11-26 | Version 1.1.1. T10: the `ucsi_acpi` blacklist needs an initramfs rebuild (`update-initramfs -u`). Without it, the module loads from the initramfs and the 0 W limit returns after a reboot. The old check (`lsinitramfs` without root) printed nothing and looked clean. Verified across a reboot: `ucsi_acpi` stays unloaded and the eGPU gets its 339 W limit right after a hot-plug. |
 | 2026-11-27 | `reference-benchmarks.md`: what was checked for Host B's slower USB4 transfers. CPU profile, bounce buffering, IOMMU mode and PCIe payload size were ruled out or matched on both hosts, so the gap is most likely the Intel vs AMD USB4 controller. T8 notes that hosts differ here. |
-| 2026-12-21 | New T11: a Radeon AI PRO R9700 (RDNA4) isn't reliable as an eGPU on Linux. The plug-in freeze and the 2-second dropouts have workarounds, but the GPU hang (`MES failed to respond`) has no known fix. Went back to the RX 7900 XTX. README: compatibility table updated. |
+| 2026-12-21 | New T11: a Radeon AI PRO R9700 (RDNA4) isn't reliable as an eGPU on Linux: the 2-second dropouts have a workaround, but the GPU hang (`MES failed to respond`) has no known fix. Went back to the RX 7900 XTX. README: compatibility table updated. |
+| 2026-12-21 | Version 1.2.0. New T12: on Host B the USB-C link resets about 2 s after plug-in, and `amdgpu` freezes if it starts in that gap. T11 first blamed the R9700 for this; the RX 7900 XTX does it too. `egpu-on` now waits for the link to settle (new setting `EGPU_SETTLE`), loads `amdgpu` if it's blacklisted, and stops with exit `3` if the card doesn't answer or has hung. In both scripts, writes that can block in the driver now time out. It also recognizes a failed driver start. T4: the on-and-off start failures are fixed by turning off PCIe link-speed switching (3 clean starts out of 3); reseating the connectors, the earlier advice, didn't help. |

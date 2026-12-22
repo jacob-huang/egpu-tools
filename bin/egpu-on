@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # egpu-on: bring a Thunderbolt/USB4 eGPU online and verify it.
 #
-# Handles every starting state (see the runbook, §3, §5, T2, T3, T5):
+# Handles every starting state (see the runbook, §3, §5, T2, T3, T5, T12):
 #   - already attached and healthy      -> report status, change nothing
+#   - attached, driver not loaded       -> waits for the link to settle, then
+#     (amdgpu blacklisted, T12)            loads amdgpu
 #   - attached but broken (runtime PM   -> PCI remove + rescan to re-initialize
 #     hang, no driver bound)               (asks first unless -y)
 #   - detached by egpu-off, cable still -> PCI rescan
@@ -10,6 +12,12 @@
 #   - enclosure not connected yet       -> waits for you to power it on and
 #                                          plug in the cable, authorizes it if
 #                                          needed, then rescans
+#   - card not answering, or hung        -> stops (exit 3): only a full power-off
+#                                          of the PC and the enclosure helps
+# "Settled" means connected without a break for EGPU_SETTLE seconds (default 6).
+# Some hosts reset the USB-C link about 2 s after plug-in, and a driver that
+# starts in that gap freezes. Blacklist amdgpu there so that egpu-on loads it
+# (runbook T12; only if the PC's own GPU doesn't use amdgpu).
 # Finally it makes sure runtime PM is off and checks that Vulkan sees the GPU.
 # It warns if the card's power limit reads 0 W, which keeps it at its lowest
 # clocks, and says whether the kernel thinks the PC runs on battery (runbook T10).
@@ -79,26 +87,76 @@ egpu_load_config
 WAIT_TB=${WAIT_ARG:-$EGPU_WAIT_TB}
 START_TS=$(date '+%Y-%m-%d %H:%M:%S')
 
+# Write $2 to sysfs file $3, giving up after $1 seconds (returns 124).
+sysfs_write() {
+  # shellcheck disable=SC2016  # expanded by the inner sh
+  egpu_run_bounded "$1" sh -c 'echo "$1" > "$2"' _ "$2" "$3"
+}
+
+# Stop here if the card can't be used or recovered: touching it further would only
+# freeze this script too. A runtime-PM hang (state "error") is recoverable (T5).
+stop_if_dead() {
+  local g=$1 msg=""
+  if ! egpu_answers "$g"; then
+    [[ "$(egpu_rpm "$g")" == error ]] && return 0
+    msg="The eGPU at $g doesn't answer on the PCI bus."
+  else
+    msg=$(egpu_hang "$g")
+    if [[ -n "$msg" && -n "$(egpu_driver "$g")" ]]; then msg="The eGPU at $g has hung: $msg"
+    elif [[ -n "$msg" ]]; then msg="The driver failed to start the eGPU at $g: $msg"; fi
+  fi
+  [[ -n "$msg" ]] || return 0
+  err "$msg"
+  err "It can't be recovered while the PC is running. Don't unplug it now. Save your work,"
+  err "shut the PC down (if that hangs, hold the power button), then switch the enclosure off."
+  err "See runbook T4 (driver failed to start), T12 (freeze at plug-in) and T11 (RDNA4 cards)."
+  exit 3
+}
+
+settle() {
+  info "Waiting for the connection to stay up for ${EGPU_SETTLE}s ..."
+  egpu_wait_settled "$EGPU_SETTLE" $((EGPU_SETTLE + 40)) && return 0
+  err "The enclosure keeps disconnecting. Check the cable and ports (runbook T1, T12)."
+  exit 3
+}
+
+# Load the GPU's driver if nothing else did (amdgpu blacklisted, runbook T12).
+load_driver() {
+  local g=$1 mod rc=0
+  [[ -z "$(egpu_driver "$g")" ]] || return 0
+  mod=$(egpu_missing_module "$g")
+  [[ -n "$mod" ]] || return 0
+  stop_if_dead "$g"
+  info "Loading the $mod driver ..."
+  egpu_run_bounded "$EGPU_WAIT_GPU" modprobe "$mod" || rc=$?
+  (( rc == 0 )) && return 0
+  if (( rc == 124 )); then err "Loading $mod timed out (stuck in the driver); see the runbook, T12."
+  else err "Loading $mod failed (modprobe exit code $rc); see the runbook, T4."; fi
+  exit 3
+}
+
 pci_remove_gpu() {
   local g=$1 slot=${1%.*} f rc
   # Other functions (HDMI audio etc.) first. Each write can block in the driver,
   # so time it out like the GPU itself.
   for f in "$SYS_PCI/$slot".*; do
     [[ -e "$f" && "$(basename "$f")" != "$g" ]] || continue
-    rc=0; timeout "$EGPU_REMOVE_TIMEOUT" sh -c "echo 1 > $f/remove" 2>/dev/null || rc=$?
+    rc=0; sysfs_write "$EGPU_REMOVE_TIMEOUT" 1 "$f/remove" 2>/dev/null || rc=$?
     (( rc != 124 )) || { err "Removing $(basename "$f") timed out (stuck in the driver); see the runbook, T6."; exit 3; }
   done
-  timeout "$EGPU_REMOVE_TIMEOUT" sh -c "echo 1 > $SYS_PCI/$g/remove" \
+  sysfs_write "$EGPU_REMOVE_TIMEOUT" 1 "$SYS_PCI/$g/remove" \
     || { err "Removing $g timed out (stuck in the driver); see the runbook, T6."; exit 3; }
   sleep 2
 }
 
 rescan_and_wait() {
   info "Rescanning the PCI bus ..."
-  echo 1 > /sys/bus/pci/rescan
+  sysfs_write "$EGPU_REMOVE_TIMEOUT" 1 /sys/bus/pci/rescan \
+    || { err "The PCI rescan failed or timed out; see the runbook, T6."; exit 3; }
   local i g
   for ((i = 0; i < EGPU_WAIT_GPU; i++)); do
     g=$(egpu_gpu_addr)
+    [[ -z "$g" ]] || load_driver "$g"
     if [[ -n "$g" && -n "$(egpu_driver "$g")" && -e /dev/dri/by-path/pci-$g-render ]]; then
       return 0
     fi
@@ -134,7 +192,19 @@ attach_gate() {
 
 # --- 1. Already on the PCI bus? -----------------------------------------------
 GPU=$(egpu_gpu_addr)
+if [[ -n "$GPU" && -z "$(egpu_driver "$GPU")" ]]; then
+  settle                      # just plugged in? it may drop once and come back
+  GPU=$(egpu_gpu_addr)
+fi
 if [[ -n "$GPU" ]]; then
+  stop_if_dead "$GPU"
+  if [[ -z "$(egpu_driver "$GPU")" && -n "$(egpu_missing_module "$GPU")" ]]; then
+    attach_gate
+    load_driver "$GPU"
+    stop_if_dead "$GPU"
+    for ((i = 0; i < EGPU_WAIT_GPU; i++)); do egpu_healthy "$GPU" && break; sleep 1; done
+    stop_if_dead "$GPU"
+  fi
   if egpu_healthy "$GPU"; then
     ok "eGPU already attached at $GPU and healthy ($(egpu_driver "$GPU"), runtime PM: $(egpu_rpm "$GPU"))"
   else
@@ -153,7 +223,8 @@ if [[ -n "$GPU" ]]; then
       read -r -p "Re-initialize the eGPU now? [y/N] " ans
       [[ "$ans" =~ ^[Yy]$ ]] || { err "Aborted."; exit 4; }
     fi
-    echo on > "$SYS_PCI/$GPU/power/control" 2>/dev/null || true
+    rc=0; sysfs_write 10 on "$SYS_PCI/$GPU/power/control" 2>/dev/null || rc=$?
+    (( rc != 124 )) || { err "The driver is stuck; the eGPU can't be re-initialized. See the runbook, T6."; exit 3; }
     info "Removing $GPU ..."
     pci_remove_gpu "$GPU"
     rescan_and_wait || { err "eGPU did not come back after rescan. Power-cycle the enclosure (runbook T6)."; exit 3; }
@@ -175,8 +246,10 @@ else
       [[ -n "$EGPU_TB_NAME" ]] && err "Devices seen: $(egpu_tb_list | xargs -d '\n' | sed 's/) /), /g')"
       exit 2
     fi
-    sleep 3   # let boltd authorize and the tunnel settle
   fi
+  settle      # also gives boltd time to authorize it
+  TB=$(egpu_tb_dev)
+  [[ -n "$TB" ]] || { err "The enclosure disconnected again. See the runbook, T1."; exit 2; }
   ok "Enclosure detected: $(cat "$TB/vendor_name" 2>/dev/null) $(cat "$TB/device_name") ($(basename "$TB"))"
 
   # --- 3. Authorization ---------------------------------------------------------
@@ -198,6 +271,7 @@ else
   # After a fresh plug-in the kernel enumerates it by itself; give it a moment
   # before forcing a rescan (needed after egpu-off without unplugging).
   for ((i = 0; i < 10; i++)); do GPU=$(egpu_gpu_addr); [[ -n "$GPU" ]] && break; sleep 1; done
+  [[ -z "$GPU" ]] || load_driver "$GPU"
   if [[ -z "$GPU" ]] || [[ -z "$(egpu_driver "$GPU")" ]]; then
     rescan_and_wait || { err "GPU did not appear / bind within ${EGPU_WAIT_GPU}s. See runbook T3/T4."; exit 3; }
   else
@@ -209,6 +283,7 @@ fi
 # --- 5. Post-checks -----------------------------------------------------------
 GPU=$(egpu_gpu_addr)
 [[ -n "$GPU" ]] || { err "eGPU not on the PCI bus."; exit 3; }
+stop_if_dead "$GPU"
 DEV=$SYS_PCI/$GPU
 DRIVER=$(egpu_driver "$GPU")
 PCI_ID=$(egpu_pci_id "$GPU")
@@ -216,7 +291,8 @@ PCI_ID=$(egpu_pci_id "$GPU")
 # Runtime PM must stay off (the resume hang). The udev rule should have done it.
 if [[ "$(cat "$DEV/power/control")" != on ]]; then
   warn "Runtime PM was enabled; disabling it now."
-  echo on > "$DEV/power/control"
+  sysfs_write 10 on "$DEV/power/control" \
+    || { err "Couldn't disable runtime PM: the driver may be stuck. See the runbook, T6."; exit 3; }
 fi
 [[ -f "$RUNPM_RULE" ]] || warn "Missing $RUNPM_RULE: runtime PM will be re-enabled on next plug-in (runbook T5)."
 

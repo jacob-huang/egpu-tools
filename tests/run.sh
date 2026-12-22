@@ -129,6 +129,39 @@ mkdir -p "$F/drivers/amdgpu"; ln -s ../../drivers/amdgpu "$F/pci/0000:08:00.0/dr
 mkdir -p "$F/pci/0000:08:00.0/hwmon/hwmon3"; echo 339000000 > "$F/pci/0000:08:00.0/hwmon/hwmon3/power1_cap"
 [[ "$(det 'egpu_power_cap 0000:08:00.0')" == 339 ]] && t_ok "egpu_power_cap in watts" || t_fail "egpu_power_cap in watts" "$(det 'egpu_power_cap 0000:08:00.0')"
 
+# Dead or hung cards (runbook T11, T12).
+printf '\x02\x10\x4c\x74' > "$F/pci/0000:08:00.0/config"
+det 'egpu_answers 0000:08:00.0' && t_ok "egpu_answers on a live card" || t_fail "egpu_answers on a live card"
+printf '\xff\xff\xff\xff' > "$F/pci/0000:08:00.0/config"
+! det 'egpu_answers 0000:08:00.0' && t_ok "egpu_answers: all ff means no answer" || t_fail "egpu_answers on all ff"
+! det 'egpu_answers 0000:99:00.0' && t_ok "egpu_answers on a missing device" || t_fail "egpu_answers on a missing device"
+hang() { det 'egpu_log_hang 0000:08:00.0'; }
+A="kernel: amdgpu 0000:08:00.0:"
+[[ "$(printf '%s\n' "$A initializing kernel modesetting" "$A SMU is in hanged state, failed" "$A later" | hang)" == "SMU is in hanged state, failed" ]] \
+  && t_ok "egpu_log_hang finds an SMU hang" || t_fail "egpu_log_hang finds an SMU hang"
+[[ -n "$(printf '%s\n' "$A MES(0) failed to respond to msg=RESET" | hang)" ]] && t_ok "egpu_log_hang finds a MES hang" || t_fail "egpu_log_hang finds a MES hang"
+[[ -n "$(printf '%s\n' "$A initializing kernel modesetting" "$A Fatal error during GPU init" | hang)" ]] && t_ok "egpu_log_hang finds a failed driver start" || t_fail "egpu_log_hang finds a failed driver start"
+[[ -z "$(printf '%s\n' "$A device lost from bus!" "$A initializing kernel modesetting" | hang)" ]] \
+  && t_ok "egpu_log_hang ignores hangs before the last driver start" || t_fail "egpu_log_hang ignores old hangs"
+[[ -z "$(printf '%s\n' "$A MES(0) failed to respond" "$A GPU reset(1) succeeded!" | hang)" ]] \
+  && t_ok "egpu_log_hang ignores a hang the driver recovered" || t_fail "egpu_log_hang ignores recovered hangs"
+[[ -z "$(printf '%s\n' "kernel: amdgpu 0000:64:00.0: SMU is in hanged state" | hang)" ]] \
+  && t_ok "egpu_log_hang ignores other GPUs" || t_fail "egpu_log_hang ignores other GPUs"
+
+# Driver loading and link settling (runbook T12).
+mkdir -p "$F/module"
+[[ "$(det "SYS_MODULE=$F/module; egpu_missing_module 0000:08:00.0")" == amdgpu ]] && t_ok "AMD card, amdgpu not loaded -> amdgpu" || t_fail "egpu_missing_module"
+mkdir -p "$F/module/amdgpu"
+[[ -z "$(det "SYS_MODULE=$F/module; egpu_missing_module 0000:08:00.0")" ]] && t_ok "amdgpu already loaded -> nothing to load" || t_fail "egpu_missing_module when loaded"
+[[ -z "$(det "SYS_MODULE=$F/none; egpu_missing_module 0000:07:00.0")" ]] && t_ok "non-AMD device -> nothing to load" || t_fail "egpu_missing_module on non-AMD"
+det 'egpu_wait_settled 1 4' && t_ok "a steady link settles" || t_fail "a steady link settles"
+( for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do rm -rf "$F/tb/0-1"; sleep 0.25; mktb 0-1 CalDigit TS4; sleep 0.25; done ) &
+! det 'egpu_wait_settled 2 4' && t_ok "a link that keeps dropping doesn't settle" || t_fail "a dropping link doesn't settle"
+wait
+! bash -c ". lib/egpu-tools/common.sh; SYS_PCI=$F/none SYS_TB=$F/none; egpu_wait_settled 1 2" && t_ok "no enclosure -> doesn't settle" || t_fail "no enclosure doesn't settle"
+expect_rc "egpu_run_bounded passes the exit code" 7 det 'egpu_run_bounded 5 sh -c "exit 7"'
+expect_rc "egpu_run_bounded gives up on a stuck command" 124 det 'egpu_run_bounded 1 sh -c "trap : TERM; sleep 3; sleep 0" 2>/dev/null >/dev/null'
+
 # Mains detection mirrors power_supply_is_system_supplied().
 mkpsu() {  # mkpsu NAME TYPE SCOPE ONLINE
   local d=$F/psu/$1; mkdir -p "$d"; echo "$2" > "$d/type"; echo "$3" > "$d/scope"; echo "$4" > "$d/online"
