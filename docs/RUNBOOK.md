@@ -438,7 +438,9 @@ flowchart TD
     C -- no --> T3["T3: PCIe tunnel / rescan"]
     C -- yes --> D{"driver in use:<br/>amdgpu?"}
     D -- no --> T4["T4: driver probe failed"]
-    D -- yes --> E{"runtime_status<br/>= error, or Vulkan says<br/>INCOMPATIBLE_DRIVER?"}
+    D -- yes --> M{"Kernel log shows<br/>trn=, SMU hanged or<br/>MES failed?"}
+    M -- yes --> T11["T11: RDNA4 card<br/>drops out or hangs"]
+    M -- no --> E{"runtime_status<br/>= error, or Vulkan says<br/>INCOMPATIBLE_DRIVER?"}
     E -- yes --> T5["T5: runtime PM hang<br/>remove and rescan"]
     E -- no --> F{"App runs on iGPU<br/>instead?"}
     F -- yes --> T7["T7: GPU selection"]
@@ -582,6 +584,37 @@ egpu-off && egpu-on                                                       # the 
 Trade-off: `/sys/class/typec` (USB-C role and alt-mode status) disappears. USB-C ports and the USB4 eGPU port keep working, because the firmware manages them. **Don't skip `update-initramfs`.** Ubuntu's initramfs includes `ucsi_acpi`, which then loads early in boot with the initramfs's own copy of `/etc/modprobe.d`. Without the rebuild, the blacklist is ignored and the 0 W limit returns after a reboot (seen 2026-11-26). Checking with `lsinitramfs` needs `sudo`: the initramfs is readable only by root, and without sudo the check prints nothing, which looks like a clean result. After the next boot, `lsmod | grep ucsi_acpi` should print nothing. To undo, delete the file, run `sudo update-initramfs -u` and reboot.
 
 Ruled out on that host: the enclosure's PSU (the same card holds 339 W on the reference host) and the PCIe `ACSViol` errors on its Thunderbolt root port (booting with `pci=noaer` removed the error reports, but the 0 W limit remained).
+
+### T11. RDNA4 card (Radeon AI PRO R9700) drops out, freezes the PC or hangs
+
+**Status: no fix known (2026-12-21). Don't rely on this card as an eGPU on Linux.** Seen with an ASRock Radeon AI PRO R9700 (Navi 48, `1002:7551`) in the Core X V2 on Host B (Dell Pro Micro Plus, Intel Thunderbolt 4), kernel 7.0.0-48, `linux-firmware` 20260319, Mesa 26.2.4. The RX 7900 XTX had worked in the same enclosure model on the same port. Other RDNA4 cards (9070 XT, 9060 XT) have similar reports.
+
+```bash
+journalctl -k -b | grep -E 'trn=|UnsupReq|device lost|hanged state|ring .* timeout|MES.*failed to respond'
+```
+
+There were three separate problems:
+
+| Problem | Signs | Result |
+|---|---|---|
+| **Freeze at plug-in** | The enclosure disconnects about 1.3 s after the PCIe link comes up, then reconnects within a second (all 4 hot-plugs with this card; none of 8 logged with the 7900 XTX on this host). `amdgpu` starts during the gap, reads all `ff` and loops on `trn=2 ACK should not assert!`. Seen on 7.0.0-44 and -48 | **Avoided** by loading `amdgpu` by hand once the link has settled |
+| **Dropouts every 2 s** | The GPU vanishes from the bus for a few milliseconds. Each time, the card's own PCIe switch (`1002:1479`) logs `UnsupReq` and `device recovery failed`. Ends in `device lost from bus!` and `SMU is in hanged state` | **Stopped** by turning off PCIe link-speed switching: `ppfeaturemask=0xfff7bffb` (the default without `0x4`) |
+| **GPU hang** | `ring gfx_0.0.0 timeout`, then `MES(0) failed to respond to msg=RESET`; the GPU reset never finishes | **Not fixed** |
+
+The hang came on the third GPU program after boot, nearly 3 minutes into 1080p `glmark2`, at about 50 W and 50 °C. Before that, `vkmark` had passed at up to 285 W, so power and heat are unlikely causes. There were no dropouts or PCIe errors at the time.
+
+**What others found:** [an owner of the same card](https://raw.githubusercontent.com/zoan37/omarchy-setup/master/r9700-egpu-thunderbolt.md) (October 2026) gets the same hang in a different dock, on an AMD and an Intel host, with kernels 6.18 and 7.2 and two newer MES firmware versions. The card passed the same test on Windows 11, which points to the Linux driver rather than the card. Their only workaround is a single long-running process, such as one `llama-server`. [Another owner](https://community.frame.work/t/egpu-bootloop-issues-on-fedora-44/82128?page=8) still had hangs in December 2026 with power management off. That write-up links it to drm/amd issues #5036, #5100 and #5294; check those before trying again.
+
+**Recovery:** a full power-off of both the PC and the enclosure. `systemctl poweroff` and SysRq both failed here, so the PC's power had to be cut. Until then, anything that opens the GPU freezes too, including the file manager and graphical password dialogs. **`egpu-on` can't recover this**: it froze on the plug-in failure, and it doesn't detect an SMU or MES hang, so it can report a hung card as healthy.
+
+**To test an RDNA4 card again,** with the eGPU unplugged, create `/etc/modprobe.d/egpu-test.conf`:
+
+```
+blacklist amdgpu
+options amdgpu ppfeaturemask=0xfff7bffb
+```
+
+Plug in, wait 15 s, then run `sudo modprobe amdgpu`. Save your work first. **Delete the file before using another AMD card**, because it stops that card's driver from loading too. Not tried: Ubuntu's 7.3 kernel (`linux-image-oem-26.04b`) and the card in a desktop PCIe slot.
 
 ### Collect diagnostics for a bug report
 ```bash
@@ -772,3 +805,4 @@ Re-checks, the full-load stress test at 8K (the card holds its 339 W limit), hos
 | 2026-11-26 | Version 1.1.0. New T10: a 0 W power limit keeps the eGPU at its lowest clocks when the kernel thinks the PC runs on battery. Seen on a Dell Pro Micro Plus, whose USB-C ports (`ucsi_acpi`) register as offline power supplies; fixed by blacklisting `ucsi_acpi`. `egpu-on` shows the power limit and warns at 0 W (exit codes unchanged); `egpu-bench` reports `on mains` and no longer exits 1 on success. T4: the enclosure PSU was ruled out. `reference-benchmarks.md`: Host B specs and results, including a Balanced vs Performance comparison. |
 | 2026-11-26 | Version 1.1.1. T10: the `ucsi_acpi` blacklist needs an initramfs rebuild (`update-initramfs -u`). Without it, the module loads from the initramfs and the 0 W limit returns after a reboot. The old check (`lsinitramfs` without root) printed nothing and looked clean. Verified across a reboot: `ucsi_acpi` stays unloaded and the eGPU gets its 339 W limit right after a hot-plug. |
 | 2026-11-27 | `reference-benchmarks.md`: what was checked for Host B's slower USB4 transfers. CPU profile, bounce buffering, IOMMU mode and PCIe payload size were ruled out or matched on both hosts, so the gap is most likely the Intel vs AMD USB4 controller. T8 notes that hosts differ here. |
+| 2026-12-21 | New T11: a Radeon AI PRO R9700 (RDNA4) isn't reliable as an eGPU on Linux. The plug-in freeze and the 2-second dropouts have workarounds, but the GPU hang (`MES failed to respond`) has no known fix. Went back to the RX 7900 XTX. README: compatibility table updated. |

@@ -148,7 +148,7 @@ Exit codes are stable, so you can script around them:
 
 ## Common issues and troubleshooting
 
-Work through the symptom that matches. The runbook's [troubleshooting section](docs/RUNBOOK.md#6-troubleshooting) has the full checks (T1–T10) and a [diagnostics bundle](docs/RUNBOOK.md#collect-diagnostics-for-a-bug-report) for bug reports.
+Work through the symptom that matches. The runbook's [troubleshooting section](docs/RUNBOOK.md#6-troubleshooting) has the full checks (T1–T11) and a [diagnostics bundle](docs/RUNBOOK.md#collect-diagnostics-for-a-bug-report) for bug reports.
 
 **`egpu-on` says the enclosure isn't detected (exit `2`)**
 1. Check the enclosure is powered on: power cord, PSU switch, power LED or fans.
@@ -213,6 +213,7 @@ The file also holds timeouts and extra processes allowed to hold the eGPU during
 | | Status |
 |---|---|
 | Razer Core X V2 + AMD RX 7900 XTX, USB4 40 Gb/s, Ubuntu 26.04, GNOME 50 Wayland | Tested |
+| AMD RDNA4 (tested: Radeon AI PRO R9700, same enclosure) | **Not reliable:** the GPU hangs under load and needs a full power-off. No known fix; see [T11](docs/RUNBOOK.md#t11-rdna4-card-radeon-ai-pro-r9700-drops-out-freezes-the-pc-or-hangs) |
 | Other Thunderbolt 3/4/5 or USB4 enclosures, other AMD GPUs | Expected to work |
 | NVIDIA (proprietary driver) | Detection and `/dev/nvidiaN` checks are implemented but untested |
 | KDE Plasma, other desktops | The scripts work; the GNOME-specific checks just pass. Hot-remove behavior of other compositors is untested |
